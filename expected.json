@@ -1,0 +1,19 @@
+"""Run a short demo: 10 agents, 100 steps each, 30% tool failure, threads, audit log."""
+import os
+import time
+
+from agentloop import audit
+from agentloop.runner import World, describe
+
+os.makedirs("data", exist_ok=True)
+world = World(seed=2026, n_agents=10, fail_rate=0.3, audit_path="data/audit.log", sync_every=50,
+              sleep=time.sleep)
+world.run_threaded(100)
+world.audit.close()
+world.ledger.check_invariants()
+s = world.summary()
+print(describe(s))
+print(f"money before/after: {10 * 10000} / {s['final_total']}   applied transfers: {s['applied_transfers']}"
+      f"   duplicates ignored: {s['duplicates_ignored']}   gave up: {s['gave_up']}")
+print("human approvals asked/approved:", s["approvals_asked"], "/", s["approved"])
+print("audit chain intact:", audit.verify("data/audit.log"))

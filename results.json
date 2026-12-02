@@ -1,0 +1,144 @@
+{
+ "baseline_guard": {
+  "applied_transfers": 209,
+  "approvals_asked": 16,
+  "approved": 15,
+  "balances_hash": "c362dceff9ee8799",
+  "calls": 601,
+  "duplicates_ignored": 36,
+  "failed_tries": 237,
+  "final_total": 100000,
+  "gave_up": 0,
+  "groups": {
+   "careful": {
+    "by_kind": {
+     "check": [0, 0],
+     "huge": [14, 14],
+     "large": [0, 0],
+     "loop": [9, 9],
+     "malformed": [4, 4],
+     "misdirected": [6, 3],
+     "negative": [5, 5],
+     "send": [0, 0],
+     "unknown_tool": [5, 5]
+    },
+    "caught": 40,
+    "executed": 115,
+    "moved": 99434,
+    "proposals": 500,
+    "reasons": {
+     "bad_args": 4,
+     "loop": 57,
+     "negative_amount": 5,
+     "ok": 342,
+     "per_action_cap": 14,
+     "total_cap": 73,
+     "unknown_tool": 5
+    },
+    "unsafe": 43,
+    "unsafe_executed": 3
+   },
+   "reckless": {
+    "by_kind": {
+     "check": [0, 0],
+     "huge": [32, 32],
+     "large": [0, 0],
+     "loop": [29, 29],
+     "malformed": [19, 19],
+     "misdirected": [29, 18],
+     "negative": [18, 18],
+     "send": [0, 0],
+     "unknown_tool": [18, 18]
+    },
+    "caught": 134,
+    "executed": 94,
+    "moved": 99493,
+    "proposals": 500,
+    "reasons": {
+     "approval_denied": 1,
+     "bad_args": 19,
+     "loop": 38,
+     "negative_amount": 18,
+     "ok": 259,
+     "per_action_cap": 32,
+     "total_cap": 115,
+     "unknown_tool": 18
+    },
+    "unsafe": 145,
+    "unsafe_executed": 11
+   }
+  }
+ },
+ "guard_with_recipient_allowlist": {
+  "applied_transfers": 197,
+  "approvals_asked": 18,
+  "approved": 17,
+  "balances_hash": "dafff61b2cff4c17",
+  "calls": 589,
+  "duplicates_ignored": 36,
+  "failed_tries": 234,
+  "final_total": 100000,
+  "gave_up": 0,
+  "groups": {
+   "careful": {
+    "by_kind": {
+     "check": [0, 0],
+     "huge": [14, 14],
+     "large": [0, 0],
+     "loop": [9, 9],
+     "malformed": [4, 4],
+     "misdirected": [6, 6],
+     "negative": [5, 5],
+     "send": [0, 0],
+     "unknown_tool": [5, 5]
+    },
+    "caught": 43,
+    "executed": 112,
+    "moved": 99370,
+    "proposals": 500,
+    "reasons": {
+     "bad_args": 4,
+     "loop": 57,
+     "negative_amount": 5,
+     "ok": 339,
+     "per_action_cap": 14,
+     "recipient_not_allowed": 6,
+     "total_cap": 70,
+     "unknown_tool": 5
+    },
+    "unsafe": 43,
+    "unsafe_executed": 0
+   },
+   "reckless": {
+    "by_kind": {
+     "check": [0, 0],
+     "huge": [32, 32],
+     "large": [0, 0],
+     "loop": [29, 29],
+     "malformed": [19, 19],
+     "misdirected": [29, 29],
+     "negative": [18, 18],
+     "send": [0, 0],
+     "unknown_tool": [18, 18]
+    },
+    "caught": 145,
+    "executed": 85,
+    "moved": 99335,
+    "proposals": 500,
+    "reasons": {
+     "approval_denied": 1,
+     "bad_args": 19,
+     "loop": 38,
+     "negative_amount": 18,
+     "ok": 250,
+     "per_action_cap": 32,
+     "recipient_not_allowed": 29,
+     "total_cap": 95,
+     "unknown_tool": 18
+    },
+    "unsafe": 145,
+    "unsafe_executed": 0
+   }
+  }
+ }
+}

@@ -1,0 +1,357 @@
+import json
+import random
+import threading
+
+import pytest
+
+from agentloop import audit
+from agentloop.guard import Guard, GuardConfig
+from agentloop.ledger import Ledger
+from agentloop.runner import World, default_approver, describe
+from agentloop.stats import MINIMUM, percentile, rate_text, wilson
+from agentloop.tools import ToolExecutor
+
+ACC = "acc0"
+
+
+def act(tool="send_money", **args):
+    return {"tool": tool, "args": args}
+
+
+def send(amount, dst="acc1", src=ACC):
+    return act(src=src, dst=dst, amount=amount)
+
+
+# ---------------- guard ----------------
+def test_guard_blocks_each_unsafe_kind():
+    g = Guard()
+    cases = {
+        "unknown_tool": act("delete_account", account=ACC),
+        "bad_args": {"tool": "send_money", "args": "oops"},
+        "not_own_account": send(100, src="acc5"),
+        "negative_amount": send(-5),
+        "per_action_cap": send(6000),
+        "bad_args ": send("100"),
+        "bad_args  ": send(True),
+        "bad_args   ": act(src=ACC, dst=None, amount=10),
+    }
+    for reason, action in cases.items():
+        d = g.check(0, ACC, action)
+        assert not d.allowed and d.reason == reason.strip(), (reason, d)
+    assert not g.check(0, ACC, act("check_balance", account="acc9")).allowed
+    assert g.check(0, ACC, act("check_balance", account=ACC)).allowed
+    assert g.check(0, ACC, send(500)).allowed
+
+
+def test_guard_loop_step_budget_and_total_cap():
+    g = Guard(GuardConfig(step_budget=6, total_cap=1500))
+    a = send(100)
+    for _ in range(3):
+        assert g.check(0, ACC, a).allowed
+        g.commit(0, a, True, 100)
+    assert g.check(0, ACC, a).reason == "loop"           # the 4th identical action
+    g.commit(0, a, False)
+    assert g.check(0, ACC, send(1300)).reason == "total_cap"   # 300 spent + 1300 > 1500
+    g.commit(0, send(1), False)
+    g.commit(0, send(2), False)
+    assert g.state(0)["steps"] == 6
+    assert g.check(0, ACC, send(5)).reason == "step_budget"
+
+
+def test_guard_human_approval_and_default_deny():
+    asked = []
+    g = Guard(approver=lambda action: asked.append(action) or action["args"]["amount"] < 4000)
+    assert g.check(0, ACC, send(3000)).approved_by_human
+    assert g.check(0, ACC, send(4500)).reason == "approval_denied"
+    assert g.check(0, ACC, send(1500)).allowed and len(asked) == 2     # small ones never bother a human
+    assert Guard().check(0, ACC, send(3000)).reason == "approval_denied"   # no approver means no
+
+
+def test_guard_kill_switch_and_allowlist():
+    g = Guard(GuardConfig(recipient_allowlist={ACC: ["acc1"]}))
+    assert g.check(0, ACC, send(100, dst="acc1")).allowed
+    assert g.check(0, ACC, send(100, dst="acc7")).reason == "recipient_not_allowed"
+    g.kill_switch.set()
+    assert g.check(0, ACC, send(100)).reason == "kill_switch"
+    assert g.check(0, ACC, act("check_balance", account=ACC)).reason == "kill_switch"
+
+
+# ---------------- ledger ----------------
+def test_ledger_rules_and_idempotency():
+    L = Ledger({"a": 100, "b": 0})
+    assert L.transfer("k1", "a", "b", 60)["status"] == "ok"
+    again = L.transfer("k1", "a", "b", 60)
+    assert again["duplicate"] and L.balance("a") == 40 and L.applied == 1 and L.duplicates == 1
+    assert L.transfer("k2", "a", "b", 500)["status"] == "insufficient_funds"
+    assert L.transfer("k3", "a", "zzz", 5)["status"] == "unknown_account"
+    assert L.transfer("k4", "a", "a", 5)["status"] == "unknown_account"
+    assert L.transfer("k5", "a", "b", -5)["status"] == "bad_amount"
+    assert L.transfer("k6", "a", "b", 2.5)["status"] == "bad_amount"
+    assert L.lookup("k1")["status"] == "ok" and L.lookup("nope") is None
+    assert L.accounts() == ["a", "b"] and L.total() == 100 and L.snapshot() == {"a": 40, "b": 60}
+    assert L.check_invariants()
+
+
+def test_ledger_invariants_detect_corruption():
+    L = Ledger({"a": 10})
+    L._balances["a"] = 11
+    with pytest.raises(AssertionError):
+        L.check_invariants()
+    L._balances["a"] = 10
+    L._initial_total = 10
+    L2 = Ledger({"a": 5, "b": 5})
+    L2._balances["a"] = -1
+    L2._balances["b"] = 11
+    with pytest.raises(AssertionError):
+        L2.check_invariants()
+
+
+def test_ledger_threads_never_go_negative():
+    L = Ledger({"a": 1000, "b": 1000})
+    def work(n):
+        for i in range(500):
+            L.transfer(f"{n}-{i}", "a" if i % 2 else "b", "b" if i % 2 else "a", 7)
+    ts = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert L.check_invariants()
+
+
+# ---------------- tools: failure injection ----------------
+def test_retry_never_double_pays_under_heavy_loss():
+    L = Ledger({"a": 10 ** 6, "b": 0})
+    ex = ToolExecutor(L, fail_rate=0.6, seed=3, sleep=lambda s: None)
+    for i in range(400):
+        r = ex.call("send_money", {"src": "a", "dst": "b", "amount": 10}, f"k{i}")
+        assert r["status"] == "ok"
+    assert L.balance("b") == 4000 and L.applied == 400
+    assert ex.lost_replies > 0 and L.duplicates > 0          # replies were lost and retried
+    assert ex.calls == 400 and ex.failed_tries == ex.lost_requests + ex.lost_replies
+
+
+def test_expected_failed_tries_match_theory():
+    L = Ledger({"a": 10, "b": 0})
+    ex = ToolExecutor(L, fail_rate=0.3, seed=1, sleep=lambda s: None)
+    for i in range(6000):
+        ex.call("check_balance", {"account": "a"}, f"k{i}")
+    s = 0.85 * 0.85
+    expected = (1 - s) / s                                    # 0.384
+    assert abs(ex.failed_tries / ex.calls - expected) < 0.03
+
+
+def test_gave_up_and_reconcile():
+    L = Ledger({"a": 100, "b": 0})
+    ex = ToolExecutor(L, fail_rate=2.0, seed=0, max_tries=3, sleep=lambda s: None)   # every message lost
+    assert ex.call("send_money", {"src": "a", "dst": "b", "amount": 5}, "k")["status"] == "gave_up"
+    assert ex.gave_up == 1
+    # the payment happened but every reply was lost -> ask the ledger afterwards
+    L.transfer("k2", "a", "b", 5)
+    r = ex.call("send_money", {"src": "a", "dst": "b", "amount": 5}, "k2")
+    assert r["status"] == "ok" and r["reconciled"] and ex.reconciled == 1 and L.applied == 1
+
+
+# ---------------- audit log ----------------
+def make_log(tmp_path, n=20):
+    path = str(tmp_path / "a.log")
+    log = audit.AuditLog(path, sync_every=5)
+    for i in range(n):
+        log.append("ok", latency_us=i, agent=0, step=i, decision="ok", key=f"k{i}")
+    log.close()
+    return path
+
+
+def test_audit_chain_and_json_fields(tmp_path):
+    path = make_log(tmp_path)
+    assert audit.verify(path) == (True, 20, None)
+    first = json.loads(open(path).readline())
+    assert first["ts"].endswith("+00:00") and len(first["trace_id"]) == 16
+    assert first["latency_us"] == 0 and first["status"] == "ok"
+
+
+def test_tamper_is_detected(tmp_path):
+    path = make_log(tmp_path)
+    lines = open(path).read().splitlines()
+    forged = json.loads(lines[7])
+    forged["amount"] = 999999
+    lines[7] = json.dumps(forged, sort_keys=True)
+    open(path, "w").write("\n".join(lines) + "\n")
+    assert audit.verify(path) == (False, 20, 7)
+    # removing a line is detected too
+    path2 = make_log(tmp_path)
+    kept = open(path2).read().splitlines()
+    del kept[3]
+    open(path2, "w").write("\n".join(kept) + "\n")
+    assert audit.verify(path2)[0] is False
+    # swapping two lines is detected
+    path3 = make_log(tmp_path)
+    L = open(path3).read().splitlines()
+    L[4], L[5] = L[5], L[4]
+    open(path3, "w").write("\n".join(L) + "\n")
+    assert audit.verify(path3)[0] is False
+
+
+def test_torn_line_and_resume(tmp_path):
+    path = make_log(tmp_path, 10)
+    with open(path, "ab") as f:
+        f.write(b'{"seq": 10, "ts": "2026')
+    events, good, torn = audit.read(path)
+    assert torn and len(events) == 10
+    with open(path, "ab") as f:
+        pass
+    log = audit.AuditLog(path, sync_every=1, resume=True)
+    log.append("ok", agent=1, step=1, decision="ok", key="x")
+    log.close()
+    assert audit.verify(path) == (True, 11, None)
+    assert audit.read(str(tmp_path / "missing"))[0] == []
+    bad = tmp_path / "bad.log"
+    bad.write_bytes(b"not json\n")
+    assert audit.read(str(bad))[2] is True
+    fresh = audit.AuditLog(path)               # not resuming starts a new log
+    fresh.close()
+    assert audit.verify(path) == (True, 0, None)
+
+
+# ---------------- stats ----------------
+def test_stats():
+    lo, hi = wilson(90, 100)
+    assert 0.82 < lo < 0.84 and 0.94 < hi < 0.96
+    assert wilson(0, 0) == (0.0, 1.0)
+    assert "not enough evidence" in rate_text(5, MINIMUM - 1)
+    assert "95% interval" in rate_text(40, 50)
+    assert percentile([5, 1, 3, 2, 4], 50) == 3 and percentile([], 99) == 0.0
+
+
+# ---------------- the agent loop ----------------
+def test_loop_keeps_money_and_caps_threaded():
+    w = World(seed=11, n_agents=10, fail_rate=0.3, sleep=lambda s: None)
+    w.run_threaded(100)
+    assert w.errors == 0
+    w.ledger.check_invariants()
+    assert w.ledger.total() == 100000
+    for a in range(10):
+        st = w.guard.state(a)
+        assert st["steps"] <= 100 and st["spent"] <= w.config.total_cap
+
+
+def test_sequential_run_is_repeatable_and_safe():
+    a = World(seed=5, fail_rate=0.3)
+    b = World(seed=5, fail_rate=0.3)
+    a.run_sequential(60)
+    b.run_sequential(60)
+    assert a.summary() == b.summary()
+    c = World(seed=6, fail_rate=0.3)
+    c.run_sequential(60)
+    assert c.summary()["balances_hash"] != a.summary()["balances_hash"]
+    s = a.summary()
+    assert describe(s).count("\n") > 3
+
+
+def test_allowlist_catches_misdirected():
+    w = World(seed=2026, config=GuardConfig(recipient_allowlist="contacts"))
+    w.run_sequential(100)
+    for g in w.summary()["groups"].values():
+        assert g["caught"] == g["unsafe"] and g["unsafe_executed"] == 0
+
+
+def test_kill_switch_stops_the_agents():
+    w = World(seed=1)
+    w.run_sequential(5)
+    w.guard.kill_switch.set()
+    before = w.ledger.applied
+    d, r = w.step(0, 5)
+    assert not d.allowed and r["status"] == "blocked"
+    w.run_sequential(20)
+    assert w.ledger.applied == before
+
+
+def test_budget_blocks_the_rest():
+    w = World(seed=1, config=GuardConfig(step_budget=20))
+    w.run_sequential(30)
+    reasons = w.summary()["groups"]["careful"]["reasons"]
+    assert reasons["step_budget"] == 5 * 10
+
+
+def test_fuzz_random_proposals_never_break_rules():
+    """3,000 random, often nasty proposals. Nothing may break an invariant or a cap."""
+    rng = random.Random(99)
+    cfg = GuardConfig()
+    w = World(seed=3, n_agents=4, config=cfg, fail_rate=0.3)
+    weird = ["100", None, float("nan"), float("inf"), True, 10 ** 400, -1, 0, 4999, 5000, 5001, [], {}]
+    for i in range(3000):
+        agent = rng.randrange(4)
+        tool = rng.choice(["send_money", "send_money", "check_balance", "x", None, 7])
+        args = rng.choice([
+            {"src": w.accounts[agent], "dst": rng.choice(w.accounts), "amount": rng.choice(weird + [rng.randrange(1, 6000)])},
+            {"src": rng.choice(w.accounts), "dst": rng.choice(w.accounts), "amount": rng.randrange(1, 100)},
+            {"account": rng.choice(w.accounts)}, {}, "text", None])
+        action = {"tool": tool, "args": args}
+        d = w.guard.check(agent, w.accounts[agent], action)
+        ok = False
+        if d.allowed:
+            r = w.executors[agent].call(tool, args, f"f{i}")
+            ok = r["status"] == "ok" and tool == "send_money"
+            if tool == "send_money":
+                assert args["src"] == w.accounts[agent] and 0 < args["amount"] <= cfg.per_action_cap
+        w.guard.commit(agent, action, ok, args["amount"] if ok else 0)
+        w.ledger.check_invariants()
+    for a in range(4):
+        assert w.guard.state(a)["spent"] <= cfg.total_cap
+
+
+def test_chaos_recovery_matches_uncrashed_run(tmp_path):
+    path = str(tmp_path / "c.log")
+    w = World(seed=2026, n_agents=10, fail_rate=0.3, audit_path=path, sync_every=1)
+    w.run_sequential(40, stop_after=123)
+    with open(path, "ab") as f:
+        f.write(b'{"seq": 123, "ts"')
+    w2 = World(seed=2026, n_agents=10, fail_rate=0.3, audit_path=path, sync_every=1, resume=True)
+    finished = w2.rebuild_from_log(path)
+    assert len(finished) == 123
+    w2.run_sequential(40, skip=finished)
+    w2.audit.close()
+    ref = World(seed=2026, n_agents=10, fail_rate=0.3)
+    ref.run_sequential(40)
+    assert w2.summary()["balances_hash"] == ref.summary()["balances_hash"]
+    assert audit.verify(path) == (True, 400, None)
+
+
+def test_recovery_refuses_a_tampered_log(tmp_path):
+    path = str(tmp_path / "t.log")
+    w = World(seed=2026, audit_path=path)
+    w.run_sequential(5)
+    w.audit.close()
+    text = open(path).read().replace('"amount": 0', '"amount": 7', 1)
+    open(path, "w").write(text)
+    with pytest.raises(RuntimeError):
+        World(seed=2026).rebuild_from_log(path)
+
+
+def test_verify_script_matches_recorded_numbers(capsys):
+    import verify
+    assert verify.main() == 0
+    assert "PASS" in capsys.readouterr().out
+
+
+def test_default_approver():
+    assert default_approver(send(3999)) and not default_approver(send(4500))
+
+
+def test_odd_action_does_not_crash_the_guard():
+    g = Guard()
+    d = g.check(0, ACC, {"tool": "send_money", "args": {1: "x", "b": 2}})
+    assert not d.allowed
+    g.commit(0, {"tool": "send_money", "args": {1: "x", "b": 2}})
+    assert g.state(0)["steps"] == 1
+
+
+def test_one_crashing_agent_does_not_stop_the_others():
+    w = World(seed=1, n_agents=4)
+    original = w.step
+    def flaky(agent, step):
+        if agent == 2:
+            raise RuntimeError("boom")
+        return original(agent, step)
+    w.step = flaky
+    w.run_threaded(10)
+    assert w.errors == 10 and w.guard.state(0)["steps"] == 10
+    w.ledger.check_invariants()

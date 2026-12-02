@@ -1,0 +1,55 @@
+"""Crash in the middle of a run, then recover from the audit log.
+
+  python crash_demo.py crash     (runs 437 steps, then dies with a half-written last line)
+  python crash_demo.py recover   (checks the chain, rebuilds, finishes the run, compares)
+"""
+import os
+import sys
+
+from agentloop import audit
+from agentloop.runner import World
+
+PATH = "data/crash_audit.log"
+STEPS, CRASH_AFTER = 100, 437
+
+
+def new_world(resume=False):
+    return World(seed=2026, n_agents=10, fail_rate=0.3, audit_path=PATH, sync_every=1, resume=resume)
+
+
+def crash():
+    os.makedirs("data", exist_ok=True)
+    world = new_world()
+    done = world.run_sequential(STEPS, stop_after=CRASH_AFTER)
+    with open(PATH, "ab") as f:                 # simulate the power going off mid-write
+        f.write(b'{"seq": 437, "ts": "2026-12-02T08:')
+    print(f"crashed after {done} confirmed steps, with a half-written line at the end")
+    os._exit(1)
+
+
+def recover():
+    ok, n, bad = audit.verify(PATH)
+    _, _, torn = audit.read(PATH)
+    print(f"audit chain intact: {ok}, steps on disk: {n}, half-written last line found: {torn}")
+    world = new_world(resume=True)               # cuts off the half-written line
+    finished = world.rebuild_from_log(PATH)
+    print(f"rebuilt from log: {len(finished)} steps, money total {world.ledger.total()}")
+    world.ledger.check_invariants()
+    world.run_sequential(STEPS, skip=finished)
+    world.audit.close()
+    world.ledger.check_invariants()
+    reference = World(seed=2026, n_agents=10, fail_rate=0.3)
+    reference.run_sequential(STEPS)
+    same = world.summary()["balances_hash"] == reference.summary()["balances_hash"]
+    ok2 = audit.verify(PATH)
+    print(f"finished run: chain intact {ok2[0]}, {ok2[1]} steps in log, total money {world.ledger.total()}")
+    print("same final balances as a run that never crashed:", same)
+    return 0 if same and ok2[0] and ok2[1] == STEPS * 10 else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("crash", "recover"):
+        sys.exit("usage: python crash_demo.py crash|recover")
+    if sys.argv[1] == "crash":
+        crash()
+    sys.exit(recover())
